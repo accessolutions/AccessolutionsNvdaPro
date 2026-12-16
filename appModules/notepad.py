@@ -41,19 +41,21 @@ class AppModule(appModuleHandler.AppModule):
 	
 	def getScript(self, gesture):
 		try:
-			identifier = gesture.normalizedIdentifiers[0]
-			if identifier.startswith("br(") and identifier.endswith("routing"):
-				return self.script_brailleRouting
+			# Le premier identifiant peut porter le modèle et le numéro du curseur
+			# (« br(baum.varioultra20):routing1 ») : chercher la forme générique parmi tous.
+			for identifier in gesture.normalizedIdentifiers:
+				if identifier.startswith("br(") and identifier.endswith(":routing"):
+					return self.script_brailleRouting
 		except (AttributeError, IndexError, TypeError):
 			log.exception(_("Impossible d’inspecter le geste du Bloc-notes"))
 		return super(AppModule, self).getScript(gesture)
 	
 	def script_brailleRouting(self, gesture):
 		if self.speakRouting:
+			# Annonce le numéro du curseur, puis amène le curseur sur la cellule comme d'habitude.
 			n = gesture.routingIndex + 1
 			speech.speakMessage(repr(n))
-		else:
-			handleGesture(gesture)
+		handleGesture(gesture)
 	script_brailleRouting.__doc__ = _("Annonce du numéro de curseur de routage")
 	
 	def script_basculeRouting(self, gesture):
