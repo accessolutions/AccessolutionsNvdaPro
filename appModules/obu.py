@@ -33,8 +33,8 @@ def _getSpeechModeOff():
 
 class AppModule(appModuleHandler.AppModule):
 
-	def __init__(self):
-		super(AppModule, self).__init__()
+	def __init__(self, *args, **kwargs):
+		super(AppModule, self).__init__(*args, **kwargs)
 		self._speechModeBeforeOpenBook = None
 		self._speechModeSaved = False
 
