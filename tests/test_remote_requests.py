@@ -28,6 +28,10 @@ global_plugin_handler = types.ModuleType("globalPluginHandler")
 global_plugin_handler.runningPlugins = set()
 sys.modules["globalPluginHandler"] = global_plugin_handler
 
+global_vars = types.ModuleType("globalVars")
+global_vars.appArgs = types.SimpleNamespace(secure=False)
+sys.modules["globalVars"] = global_vars
+
 gui = types.ModuleType("gui")
 gui.messageBox = lambda *args, **kwargs: None
 gui.mainFrame = None
@@ -183,6 +187,26 @@ class RemoteRequestsTests(unittest.TestCase):
                 remote_requests.os.startfile = old_startfile
         self.assertEqual(1, backend.disconnect_calls)
         self.assertEqual(1, len(answers))
+
+    def test_second_request_and_secure_mode_are_refused(self):
+        calls = []
+
+        def request():
+            calls.append("request")
+            remote_requests.runRemote()
+
+        old_request = remote_requests._runRemoteRequest
+        remote_requests._runRemoteRequest = request
+        try:
+            remote_requests.runRemote()
+            remote_requests.runRemote()
+            self.assertEqual(2, len(calls))
+            global_vars.appArgs.secure = True
+            remote_requests.runRemote()
+            self.assertEqual(2, len(calls))
+        finally:
+            global_vars.appArgs.secure = False
+            remote_requests._runRemoteRequest = old_request
 
     def test_no_remote_backend_still_launches(self):
         answers = []

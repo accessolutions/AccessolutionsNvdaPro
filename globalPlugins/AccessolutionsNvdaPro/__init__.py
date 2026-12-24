@@ -5,14 +5,13 @@ import os
 import ui
 import webbrowser
 from logHandler import log
-import api
 import inputCore
 import config
 import core
-import speech
 import wx
 import gui
 import globalVars
+import queueHandler
 from . import remoteRequests
 from . import updater
 from . import sharedMenu
@@ -55,6 +54,9 @@ _NAV_GESTURE_MAPPINGS = (
 )
 
 
+_navGesturesLoaded = False
+
+
 def _navGesturesPath():
 	return os.path.abspath(os.path.join(
 		os.path.dirname(__file__), "gestures.ini"
@@ -63,6 +65,8 @@ def _navGesturesPath():
 
 def unloadNavGestures():
 	"""Retire toutes les associations de navigation de cette extension."""
+	global _navGesturesLoaded
+	_navGesturesLoaded = False
 	gestureMap = inputCore.manager.localeGestureMap
 	for moduleName, className, scriptName, gesture in _NAV_GESTURE_MAPPINGS:
 		while True:
@@ -73,8 +77,22 @@ def unloadNavGestures():
 
 
 def loadNavGestures():
+	global _navGesturesLoaded
 	unloadNavGestures()
 	inputCore.manager.localeGestureMap.load(_navGesturesPath())
+	_navGesturesLoaded = True
+
+
+def syncNavGestures(force=False):
+	"""Aligne les raccourcis sur l'option du profil de configuration actif."""
+	enabled = config.conf["AccessolutionsNVDAPro"]["useFrenchNavGestures"]
+	if enabled == _navGesturesLoaded and not force:
+		return
+	if enabled:
+		loadNavGestures()
+	else:
+		unloadNavGestures()
+
 
 class SettingsDlg(gui.settingsDialogs.SettingsPanel):
 
@@ -114,10 +132,7 @@ class SettingsDlg(gui.settingsDialogs.SettingsPanel):
 		if not getattr(self, "_saveCompleted", False):
 			return
 		self._saveCompleted = False
-		if self.newVal:
-			loadNavGestures()
-		else:
-			unloadNavGestures()
+		syncNavGestures(force=True)
 
 
 class GlobalPlugin(globalPluginHandler.GlobalPlugin):
@@ -145,8 +160,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		gui.settingsDialogs.NVDASettingsDialog.categoryClasses.append(
 			SettingsDlg
 		)
-		if config.conf["AccessolutionsNVDAPro"]["useFrenchNavGestures"]:
-			loadNavGestures()
+		syncNavGestures(force=True)
+		config.post_configProfileSwitch.register(self._on_config_profile_switch)
+		config.post_configReset.register(self._on_config_reset)
 		try:
 			core.postNvdaStartup.register(self.postStartupHandler)
 			self._startup_update_registered = True
@@ -154,7 +170,24 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			# Fallback for NVDA versions without the post-startup extension point.
 			self._startup_fallback_timer = wx.CallLater(10000, self.postStartupHandler)
 
+	def _on_config_profile_switch(self):
+		if not self._terminated:
+			syncNavGestures()
+
+	def _on_config_reset(self):
+		# NVDA recharge sa carte de gestes juste après cette notification, ce qui
+		# efface les nôtres : attendre la fin de la réinitialisation.
+		queueHandler.queueFunction(queueHandler.eventQueue, self._restore_nav_gestures)
+
+	def _restore_nav_gestures(self):
+		if not self._terminated:
+			syncNavGestures(force=True)
+
 	def createMenu(self):
+		if getattr(globalVars.appArgs, "secure", False):
+			# Sur les écrans sécurisés, NVDA a les droits du système : ne proposer
+			# ni navigateur, ni connexion distante, ni mise à jour.
+			return
 		tray = getattr(getattr(gui, "mainFrame", None), "sysTrayIcon", None)
 		system_menu = getattr(tray, "menu", None)
 		self._menu_state = sharedMenu.acquire(
@@ -199,7 +232,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self._start_update_check(manual=True)
 
 	def _on_website_menu(self, event):
-		if self._terminated:
+		if self._terminated or getattr(globalVars.appArgs, "secure", False):
 			return
 		try:
 			if not webbrowser.open(ACCESSOLUTIONS_WEBSITE, new=2):
@@ -244,6 +277,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		if self._terminated:
 			return
 		self._terminated = True
+		config.post_configProfileSwitch.unregister(self._on_config_profile_switch)
+		config.post_configReset.unregister(self._on_config_reset)
 		self._stop_timer("_startup_fallback_timer")
 		self._stop_timer("_startup_update_timer")
 		self.update_manager.terminate()
@@ -275,6 +310,11 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		except (addonHandler.AddonError, AttributeError, KeyError):
 			return "0.0.0"
 
+	def _enable_update_item(self, enabled):
+		# L'entrée n'existe pas si le menu de NVDA était indisponible.
+		if self.update_item is not None:
+			self.update_item.Enable(enabled)
+
 	def _start_update_check(self, manual=False):
 		if self._terminated:
 			return
@@ -284,7 +324,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			manual=manual,
 		)
 		if started:
-			self.update_item.Enable(False)
+			self._enable_update_item(False)
 		elif manual:
 			gui.messageBox(
 				_("Une vérification des mises à jour est déjà en cours."),
@@ -298,7 +338,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	def _handle_update_check_finished(self, update, error, manual):
 		if self._terminated:
 			return
-		self.update_item.Enable(True)
+		self._enable_update_item(True)
 		if error:
 			if manual:
 				gui.messageBox(
@@ -325,12 +365,12 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			wx.YES | wx.NO | wx.ICON_INFORMATION,
 		) != wx.YES:
 			return
-		self.update_item.Enable(False)
+		self._enable_update_item(False)
 		if not self.update_manager.download_async(
 			update,
 			lambda path, error: self._on_update_download_finished(update, path, error),
 		):
-			self.update_item.Enable(True)
+			self._enable_update_item(True)
 			gui.messageBox(
 				_("Une autre opération de mise à jour est déjà en cours."),
 				_("Mise à jour d'Accessolutions NVDA Pro"),
@@ -345,7 +385,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			if path:
 				updater.remove_temporary_file(path)
 			return
-		self.update_item.Enable(True)
+		self._enable_update_item(True)
 		if error:
 			gui.messageBox(
 				_("Impossible de télécharger ou de vérifier la mise à jour.\n\n{error}").format(error=error),

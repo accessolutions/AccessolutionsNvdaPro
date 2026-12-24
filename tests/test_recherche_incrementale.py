@@ -12,7 +12,7 @@ import os
 import sys
 import types
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 
 builtins._ = lambda text: text
@@ -71,6 +71,11 @@ core = types.ModuleType("core")
 core.callLater = lambda delay, callback, *args: None
 sys.modules["core"] = core
 
+queue_handler = types.ModuleType("queueHandler")
+queue_handler.eventQueue = object()
+queue_handler.queueFunction = lambda queue, function, *args, _immediate=False: function(*args)
+sys.modules["queueHandler"] = queue_handler
+
 text_infos = types.ModuleType("textInfos")
 text_infos.POSITION_FIRST = "first"
 text_infos.POSITION_CARET = "caret"
@@ -111,12 +116,25 @@ class _TreeInterceptor:
         self.selection = None
 
 
-class BrowseModeTreeInterceptor(_TreeInterceptor):
+class BrowseModeDocumentTreeInterceptor(_TreeInterceptor):
 
     pass
 
 
-class _DelegatingTree(BrowseModeTreeInterceptor):
+class _ExcelBase:
+
+    def __init__(self):
+        self.isReady = True
+        self.passThrough = True
+
+
+# Même nom que la classe de base de NVDA, dont dérive l'intercepteur d'Excel.
+_ExcelTree = type("ExcelBrowseModeTreeInterceptor", (
+    type("BrowseModeTreeInterceptor", (_ExcelBase,), {}),
+), {})
+
+
+class _DelegatingTree(BrowseModeDocumentTreeInterceptor):
 
     def __init__(self):
         super().__init__()
@@ -361,7 +379,7 @@ class RechercheIncrementaleTests(unittest.TestCase):
         self.assertEqual("", info.text)
 
     def test_f3_and_shift_f3_use_incremental_search_context(self):
-        for identifier, reverse in (("kb:f3", False), ("kb:shift+f3", True)):
+        for identifier, reverse in (("kb:f3", False), ("kb:shift+f3", True), ("kb:f3+shift", True)):
             with self.subTest(identifier=identifier):
                 plugin = self._active_plugin()
                 plugin.searchString = "alpha"
@@ -415,6 +433,155 @@ class RechercheIncrementaleTests(unittest.TestCase):
 
                 self.assertTrue(plugin._findRelative(reverse))
                 self.assertEqual(reverse, tree.info.collapse_end)
+
+    def test_capture_never_searches_in_keyboard_thread(self):
+        for identifier in ("kb:enter", "kb:tab", "kb:f3", "kb:escape", "kb:control+a"):
+            with self.subTest(identifier=identifier):
+                plugin = self._active_plugin()
+                plugin.searchString = "alpha"
+                input_core.manager._captureFunc = plugin._captureFunc
+                for name in ("stopSearch", "_cancelSearch", "_findRelative", "_performSearch"):
+                    setattr(plugin, name, MagicMock())
+                queued = []
+                with patch.object(
+                    queue_handler, "queueFunction",
+                    lambda queue, function, *args, **kwargs: queued.append(function),
+                ):
+                    plugin._captureFunc(_Gesture(identifier))
+                self.assertEqual(1, len(queued))
+                self.assertIsNone(input_core.manager._captureFunc)
+                for name in ("stopSearch", "_cancelSearch", "_findRelative", "_performSearch"):
+                    getattr(plugin, name).assert_not_called()
+
+    def test_dead_key_is_combined_with_next_character(self):
+        for typed, dead, expected in (
+            ("for^et", True, "forêt"), ("no¨el", True, "noël"),
+            ("a^ b", True, "a^b"), ("^x", True, "^x"), ("2^e", False, "2^e"),
+        ):
+            with self.subTest(typed=typed, dead=dead):
+                plugin = self._active_plugin()
+                with patch.object(recherche_incrementale, "_isDeadKey", return_value=dead):
+                    for character in typed:
+                        self.assertFalse(
+                            plugin._captureFunc(_Gesture("kb:x", character=character))
+                        )
+                self.assertEqual(expected, plugin.searchString)
+
+    def test_backspace_first_removes_pending_accent(self):
+        plugin = self._active_plugin()
+        plugin.searchString = "for"
+        plugin._pendingDeadKey = "^"
+        plugin._captureFunc(_Gesture("kb:backspace"))
+        self.assertEqual(("for", ""), (plugin.searchString, plugin._pendingDeadKey))
+
+    def test_control_i_is_sent_to_page_in_focus_mode(self):
+        tree = BrowseModeDocumentTreeInterceptor()
+        tree.passThrough = True
+        api.focus = _Focus(tree)
+        gesture = _Gesture("kb:control+i")
+        recherche_incrementale.GlobalPlugin().script_rechercheIncrementale(gesture)
+        self.assertTrue(gesture.sent)
+        self.assertTrue(tree.passThrough)
+
+        tree.passThrough = False
+        gesture = _Gesture("kb:control+i")
+        recherche_incrementale.GlobalPlugin().script_rechercheIncrementale(gesture)
+        self.assertFalse(gesture.sent)
+
+    def test_f3_is_sent_to_page_in_focus_mode(self):
+        tree = _DelegatingTree()
+        tree.passThrough = True
+        api.focus = _Focus(tree)
+        gesture = _Gesture("kb:f3")
+        recherche_incrementale.GlobalPlugin().script_findNext(gesture)
+        self.assertTrue(gesture.sent)
+        tree.script_findNext.assert_not_called()
+
+    def test_newer_native_search_takes_priority_for_f3(self):
+        tree = _DelegatingTree()
+        tree._lastFindText = "nouveau"
+        api.focus = _Focus(tree)
+        plugin = recherche_incrementale.GlobalPlugin()
+        plugin._lastSearchText = "ancien"
+        plugin._lastSearchTreeInterceptor = tree
+        # Même texte qu'auparavant, mais validé de nouveau dans le dialogue de NVDA.
+        plugin._nativeFindText = "".join(["nou", "veau"])
+        self.assertEqual(tree._lastFindText, plugin._nativeFindText)
+        gesture = _Gesture("kb:f3")
+        plugin.script_findNext(gesture)
+        tree.script_findNext.assert_called_once_with(gesture)
+
+    def test_excel_keeps_its_shortcuts(self):
+        for pass_through in (True, False):
+            for name in ("script_rechercheIncrementale", "script_findNext", "script_findPrevious"):
+                with self.subTest(name=name, pass_through=pass_through):
+                    tree = _ExcelTree()
+                    tree.passThrough = pass_through
+                    api.focus = _Focus(tree)
+                    gesture = _Gesture("kb:x")
+                    getattr(recherche_incrementale.GlobalPlugin(), name)(gesture)
+                    self.assertTrue(gesture.sent)
+                    self.assertEqual(pass_through, tree.passThrough)
+                    self.assertIsNone(input_core.manager._captureFunc)
+
+    def test_nvda_commands_are_not_typed_in_search(self):
+        for identifier, character in (
+            ("kb:nvda+t", "t"), ("kb:numpadplus", "+"), ("kb:numpaddivide", "/"),
+        ):
+            with self.subTest(identifier=identifier):
+                plugin = self._active_plugin()
+                plugin.searchString = "abc"
+                plugin.stopSearch = MagicMock()
+                self.assertTrue(plugin._captureFunc(_Gesture(identifier, character=character)))
+                self.assertEqual("abc", plugin.searchString)
+                plugin.stopSearch.assert_called_once()
+
+        plugin = self._active_plugin()
+        plugin._captureFunc(_Gesture("kb:numlock+numpadplus", character="+"))
+        self.assertEqual("+", plugin.searchString)
+
+    def test_characters_are_translated_without_nvda_property(self):
+        plugin = self._active_plugin()
+        gesture = _GestureWithoutIdentifier(main_key_name="2")
+        del gesture.character
+        gesture.isCharacter = True
+        with patch.object(recherche_incrementale, "_translateKey", return_value=(1, "é")):
+            self.assertFalse(plugin._captureFunc(gesture))
+        self.assertEqual("é", plugin.searchString)
+
+    def test_numpad_enter_only_ends_the_search(self):
+        plugin = self._active_plugin()
+        plugin.stopSearch = MagicMock()
+        self.assertFalse(plugin._captureFunc(_Gesture("kb:numpadenter", character="\r")))
+        plugin.stopSearch.assert_called_once()
+
+    def test_dead_key_then_enter_ends_the_search(self):
+        delayed = []
+        with patch.object(core, "callLater", lambda delay, function, *args: delayed.append((function, args))):
+            plugin = self._active_plugin()
+            queued = []
+            with patch.object(recherche_incrementale, "_isDeadKey", return_value=True), patch.object(
+                queue_handler, "queueFunction",
+                lambda queue, function, *args, **kwargs: queued.append((function, args)),
+            ):
+                plugin._captureFunc(_Gesture("kb:x", character="^"))
+                plugin._captureFunc(_Gesture("kb:enter", character="\r"))
+            for function, args in delayed[:] + queued:
+                function(*args)
+        self.assertFalse(plugin._searchActive)
+
+    def test_old_timeout_does_not_stop_a_continued_search(self):
+        delayed = []
+        with patch.object(core, "callLater", lambda delay, function, *args: delayed.append((delay, function, args))):
+            plugin = self._active_plugin()
+            plugin._scheduleTimeout()
+            plugin._scheduleTimeout()
+            _delay, function, args = delayed[0]
+            function(*args)
+            self.assertTrue(plugin._searchActive)
+            _delay, function, args = delayed[1]
+            function(*args)
+        self.assertFalse(plugin._searchActive)
 
     def test_result_speaks_line_and_remaining_paragraph(self):
         plugin = recherche_incrementale.GlobalPlugin()

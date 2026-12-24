@@ -10,10 +10,14 @@ import builtins
 import hashlib
 import importlib.util
 import io
+import json
 import os
 import sys
+import threading
+import time
 import types
 import unittest
+from unittest.mock import patch
 import zipfile
 
 
@@ -117,6 +121,124 @@ class UpdaterTests(unittest.TestCase):
         finally:
             updater._fetch_bytes = old_fetch
             updater._can_write_to_disk = old_can_write
+
+
+class CheckForUpdateTests(unittest.TestCase):
+
+    @staticmethod
+    def _release(version, body):
+        name = "AccessolutionsNVDAPro-%s.nvda-addon" % version
+        return {
+            "tag_name": "v" + version,
+            "body": body,
+            "assets": [{"name": name, "browser_download_url": "https://github.com/x/" + name}],
+        }
+
+    def _check(self, data):
+        with patch.object(updater, "_fetch_bytes", return_value=data):
+            return updater.check_for_update("2026.1.1")
+
+    def test_unreadable_response_gives_a_clear_error(self):
+        with self.assertRaises(updater.UpdateError):
+            self._check(b"<html>")
+
+    def test_release_without_hash_is_skipped(self):
+        releases = [
+            self._release("2026.12.30", ""),
+            self._release("2026.12.20", "a" * 64),
+        ]
+        with self.assertLogs(updater.log, "WARNING"):
+            update = self._check(json.dumps(releases).encode())
+        self.assertEqual("2026.12.20", update.version)
+
+
+    def test_unverifiable_newest_release_is_not_reported_as_up_to_date(self):
+        with self.assertLogs(updater.log, "WARNING"), self.assertRaises(updater.UpdateError):
+            self._check(json.dumps([self._release("2026.12.30", "")]).encode())
+
+    def test_network_failure_on_hash_does_not_offer_older_release(self):
+        newest = self._release("2026.12.30", "")
+        name = newest["assets"][0]["name"] + ".sha256"
+        newest["assets"].append({"name": name, "browser_download_url": "https://github.com/x/" + name})
+        releases = json.dumps([newest, self._release("2026.12.20", "a" * 64)]).encode()
+
+        def fetch(url, cancellation=None):
+            if url.endswith(".sha256"):
+                raise updater.FetchError("réseau coupé")
+            return releases
+
+        with patch.object(updater, "_fetch_bytes", fetch), self.assertRaises(updater.FetchError):
+            updater.check_for_update("2026.1.1")
+
+    def test_terminate_does_not_wait_for_blocked_network(self):
+        release = threading.Event()
+        started = threading.Event()
+
+        def blocked(*args, **kwargs):
+            started.set()
+            release.wait(10)
+
+        manager = updater.UpdateManager()
+        with patch.object(updater, "check_for_update", blocked):
+            manager.check_async("1", lambda *args: None)
+            self.assertTrue(started.wait(5))
+            before = time.monotonic()
+            manager.terminate()
+            elapsed = time.monotonic() - before
+            release.set()
+        self.assertLess(elapsed, 1)
+
+
+class InstallBundleTests(unittest.TestCase):
+
+    def setUp(self):
+        self.calls = []
+        self.previous = types.SimpleNamespace(
+            isPendingRemove=False, requestRemove=lambda: self.calls.append("remove")
+        )
+        self.bundle = types.SimpleNamespace(_installExceptions=[])
+        for name, value in (
+            ("_installed_addon", lambda: self.previous),
+            ("_remove_stale_pending_install", lambda: None),
+        ):
+            patcher = patch.object(updater, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _installer(self, addon, error=None):
+        def install(bundle):
+            self.calls.append("install")
+            if error:
+                bundle._installExceptions.append(error)
+            return addon
+        return install
+
+    def test_old_version_is_removed_after_success(self):
+        updater._install_bundle(self._installer(object()), self.bundle)
+        self.assertEqual(["install", "remove"], self.calls)
+
+    def test_old_version_is_kept_after_failure(self):
+        for addon, error in ((None, OSError("disque plein")), (object(), OSError("onInstall")), (None, None)):
+            with self.subTest(addon=addon, error=error):
+                self.calls.clear()
+                self.bundle._installExceptions = []
+                with self.assertRaises(updater.UpdateError):
+                    updater._install_bundle(self._installer(addon, error), self.bundle)
+                self.assertEqual(["install"], self.calls)
+
+    def test_refused_while_restart_is_pending(self):
+        self.previous.isPendingRemove = True
+        with self.assertRaises(updater.UpdateError):
+            updater._install_bundle(self._installer(object()), self.bundle)
+        self.assertEqual([], self.calls)
+
+    def test_incompatible_bundle_is_refused(self):
+        with self.assertRaises(updater.UpdateError):
+            updater._check_bundle_compatibility(types.SimpleNamespace(isCompatible=False))
+        updater._check_bundle_compatibility(types.SimpleNamespace(isCompatible=True))
+        updater._check_bundle_compatibility(types.SimpleNamespace(
+            isCompatible=False, canOverrideCompatibility=True, _hasOverriddenCompat=True
+        ))
 
 
 if __name__ == "__main__":

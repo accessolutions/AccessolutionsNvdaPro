@@ -2,6 +2,7 @@
 
 import os
 import globalPluginHandler
+import globalVars
 from urllib.parse import urlencode
 
 import addonHandler
@@ -320,7 +321,26 @@ def _build_remote_url(access_key):
 	return "%s?%s" % (REMOTE_ENDPOINT, query)
 
 
+_requestInProgress = False
+
+
 def runRemote():
+	"""Lance une seule demande d'assistance à la fois, hors mode sécurisé."""
+	global _requestInProgress
+	if getattr(globalVars.appArgs, "secure", False):
+		ui.message(_("Cette commande n'est pas disponible en mode sécurisé."))
+		return
+	if _requestInProgress:
+		ui.message(_("Une demande d'assistance à distance est déjà ouverte."))
+		return
+	_requestInProgress = True
+	try:
+		_runRemoteRequest()
+	finally:
+		_requestInProgress = False
+
+
+def _runRemoteRequest():
 	"""Demande la clé du support puis lance NVDA Remote."""
 	backends = _remote_backends()
 	if not _check_remote_backends(backends):

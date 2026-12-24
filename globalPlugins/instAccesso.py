@@ -7,11 +7,13 @@ des extensions de NVDA.
 """
 
 import addonHandler
+import config
 import globalPluginHandler
 import globalVars
 import scriptHandler
 import tones
 import ui
+import wx
 from logHandler import log
 
 addonHandler.initTranslation()
@@ -51,10 +53,25 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		gesture="kb:windows+control+i",
 	)
 	def script_installNVDA(self, gesture):
+		if getattr(globalVars.appArgs, "secure", False):
+			ui.message(_("Cette commande n'est pas disponible en mode sécurisé."))
+			return
+		if config.isInstalledCopy():
+			ui.message(_("NVDA est déjà installé sur cet ordinateur."))
+			return
+		# Un dialogue modal ouvert dans un script bloquerait la boucle de NVDA.
+		wx.CallAfter(self._openInstaller)
+
+	def _openInstaller(self):
 		try:
+			from gui.message import isModalMessageBoxActive
+
+			if isModalMessageBoxActive():
+				ui.message(_("Fermez d'abord le dialogue de NVDA déjà ouvert."))
+				return
 			showInstallGui()
 		except (AttributeError, ImportError, OSError, RuntimeError, TypeError) as error:
 			log.exception("Impossible d’ouvrir l’installateur de NVDA")
 			ui.message(_("Impossible d’ouvrir l’installateur de NVDA : %s") % error)
 		else:
-			ones.beep(1000, 50)
+			tones.beep(1000, 50)

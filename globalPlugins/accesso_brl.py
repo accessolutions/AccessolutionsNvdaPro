@@ -8,11 +8,10 @@
 
 import globalPluginHandler
 import braille
+import brailleTables
 import ui
 import api
-import config
 import speech
-from logHandler import log
 import addonHandler
 
 addonHandler.initTranslation()
@@ -20,17 +19,22 @@ addonHandler.initTranslation()
 class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	def script_switchBrailleGrade(self, gesture):
-		table = config.conf["braille"]["translationTable"]
+		handler = braille.handler
+		# Lire la table active et non la configuration, qui peut valoir « auto ».
+		table = handler.table.fileName if handler is not None else None
 		if table == "fr-bfu-comp8.utb":
-			config.conf["braille"]["translationTable"] = "fr-bfu-g2.ctb"
-			speech.speakMessage (_("Braille abrégé"))
+			newTable, message = "fr-bfu-g2.ctb", _("Braille abrégé")
 		elif table == "fr-bfu-g2.ctb":
-			config.conf["braille"]["translationTable"] = "fr-bfu-comp8.utb"
-			speech.speakMessage (_("Braille intégral"))
+			newTable, message = "fr-bfu-comp8.utb", _("Braille intégral")
 		else:
-			ui.message (_("Table braille inconnue"))
-		braille.handler.handleUpdate(api.getFocusObject ())
- 
+			ui.message(_("Table braille inconnue"))
+			return
+		# Affecter handler.table change la table active et enregistre le choix.
+		handler.table = brailleTables.getTable(newTable)
+		speech.speakMessage(message)
+		focus = api.getFocusObject()
+		if focus is not None:
+			handler.handleUpdate(focus)
 
 	script_switchBrailleGrade.__doc__ = _("Bascule entre braille intégral et braille abrégé")
 	script_switchBrailleGrade.category = _("Braille")

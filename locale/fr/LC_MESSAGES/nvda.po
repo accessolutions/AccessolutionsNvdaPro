@@ -284,3 +284,30 @@ msgstr "Ouvre le site Accessolutions dans le navigateur par défaut"
 
 msgid "Impossible d'ouvrir le site Accessolutions dans le navigateur par défaut."
 msgstr "Impossible d'ouvrir le site Accessolutions dans le navigateur par défaut."
+
+msgid "Cette mise à jour n'est pas compatible avec votre version de NVDA."
+msgstr "Cette mise à jour n'est pas compatible avec votre version de NVDA."
+
+msgid "Une installation ou une suppression d'Accessolutions NVDA Pro attend déjà le redémarrage de NVDA. Redémarrez NVDA puis réessayez."
+msgstr "Une installation ou une suppression d'Accessolutions NVDA Pro attend déjà le redémarrage de NVDA. Redémarrez NVDA puis réessayez."
+
+msgid "erreur inconnue"
+msgstr "erreur inconnue"
+
+msgid "NVDA n'a pas pu installer le paquet : %s"
+msgstr "NVDA n'a pas pu installer le paquet : %s"
+
+msgid "Cette commande n'est pas disponible en mode sécurisé."
+msgstr "Cette commande n'est pas disponible en mode sécurisé."
+
+msgid "Une demande d'assistance à distance est déjà ouverte."
+msgstr "Une demande d'assistance à distance est déjà ouverte."
+
+msgid "La version %s est disponible, mais elle ne peut pas être vérifiée."
+msgstr "La version %s est disponible, mais elle ne peut pas être vérifiée."
+
+msgid "NVDA est déjà installé sur cet ordinateur."
+msgstr "NVDA est déjà installé sur cet ordinateur."
+
+msgid "Fermez d'abord le dialogue de NVDA déjà ouvert."
+msgstr "Fermez d'abord le dialogue de NVDA déjà ouvert."

@@ -113,7 +113,7 @@ def _parse_po(path):
             flush()
             continue
         if line.startswith("#, ") or line.startswith("#,"):
-            fuzzy = fuzzy or "fuzzy" in line[2:].split(",")
+            fuzzy = fuzzy or "fuzzy" in [flag.strip() for flag in line[2:].split(",")]
             continue
         if line.startswith("#"):
             continue

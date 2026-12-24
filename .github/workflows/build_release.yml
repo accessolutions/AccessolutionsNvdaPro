@@ -43,6 +43,14 @@ jobs:
               raise SystemExit("\n".join(errors))
           PY
 
+      - name: Check undefined names and unused imports
+        shell: bash
+        env:
+          PYFLAKES_BUILTINS: _
+        run: |
+          python -m pip install --disable-pip-version-check pyflakes==4.1.0
+          python -m pyflakes appModules globalPlugins tests
+
       - name: Run unit tests
         shell: bash
         run: python -m unittest discover --start-directory tests --pattern 'test_*.py' --verbose

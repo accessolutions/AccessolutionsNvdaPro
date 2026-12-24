@@ -42,3 +42,4 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			if not logHandler.isLogLevelForced():
 				logging.getLogger().setLevel(self._previousLogLevel)
 			self._previousLogLevel = None
+		super().terminate()

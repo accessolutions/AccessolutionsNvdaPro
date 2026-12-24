@@ -4,12 +4,12 @@
 # (C) Accessolutions 2015-2019
 
 import api
-import appModuleHandler
 import inputCore
 from logHandler import log
 import scriptHandler
 import speech
 import addonHandler
+from nvdaBuiltin.appModules import notepad as nvdaNotepad
 
 addonHandler.initTranslation()
 
@@ -34,7 +34,9 @@ def handleGesture(gesture):
 		focus.appModule = saveAppModule
 
 
-class AppModule(appModuleHandler.AppModule):
+class AppModule(nvdaNotepad.AppModule):
+	"""Complète le module Bloc-notes de NVDA (onglets, barre d'état) sans le remplacer."""
+
 	scriptCategory = _("Bloc-notes")
 	
 	speakRouting = False

@@ -73,6 +73,10 @@ class UpdateError(Exception):
 	"""Erreur de recherche, de téléchargement ou de validation d'une mise à jour."""
 
 
+class FetchError(UpdateError):
+	"""Échec réseau : on ne peut rien conclure sur la version concernée."""
+
+
 def _version_key(version):
 	"""Construit une clé comparable pour les versions datées de l'extension."""
 	text = str(version or "").strip().lstrip("vV")
@@ -103,40 +107,18 @@ def _can_write_to_disk():
 
 
 class _Cancellation:
-	"""Annulation coopérative d’une opération réseau en cours."""
+	"""Annulation coopérative d’une opération réseau en cours.
+
+	Ne jamais fermer la réponse depuis un autre fil : close() attend la fin de la
+	lecture en cours et figerait NVDA. Le fil réseau est un démon, il s'arrête
+	seul à la prochaine lecture ou à l'expiration du délai.
+	"""
 
 	def __init__(self):
 		self.event = threading.Event()
-		self._lock = threading.Lock()
-		self._response = None
 
 	def cancel(self):
 		self.event.set()
-		with self._lock:
-			response = self._response
-		if response is not None:
-			try:
-				response.close()
-			except (AttributeError, OSError, ValueError):
-				pass
-
-	def register_response(self, response):
-		with self._lock:
-			if self.event.is_set():
-				should_close = True
-			else:
-				self._response = response
-				should_close = False
-		if should_close:
-			try:
-				response.close()
-			except (AttributeError, OSError, ValueError):
-				pass
-
-	def unregister_response(self, response):
-		with self._lock:
-			if self._response is response:
-				self._response = None
 
 
 def _check_cancelled(cancellation):
@@ -195,30 +177,28 @@ def _fetch_bytes(url, cancellation=None):
 	)
 	try:
 		with opener.open(request, timeout=_NETWORK_TIMEOUT) as response:
-			if cancellation is not None:
-				cancellation.register_response(response)
-			try:
-				data = bytearray()
-				while True:
-					_check_cancelled(cancellation)
-					chunk = response.read(
-						min(_READ_CHUNK_SIZE, _MAX_RESPONSE_SIZE + 1 - len(data))
-					)
-					data.extend(chunk)
-					if len(data) > _MAX_RESPONSE_SIZE:
-						raise UpdateError(_("La réponse reçue est trop volumineuse"))
-					if not chunk:
-						break
-				return bytes(data)
-			finally:
-				if cancellation is not None:
-					cancellation.unregister_response(response)
+			data = bytearray()
+			while True:
+				_check_cancelled(cancellation)
+				chunk = response.read(
+					min(_READ_CHUNK_SIZE, _MAX_RESPONSE_SIZE + 1 - len(data))
+				)
+				data.extend(chunk)
+				if len(data) > _MAX_RESPONSE_SIZE:
+					raise UpdateError(_("La réponse reçue est trop volumineuse"))
+				if not chunk:
+					break
+			return bytes(data)
 	except UpdateError:
 		raise
 	except (HTTPError, URLError, OSError, ValueError) as error:
 		if cancellation is not None and cancellation.event.is_set():
 			raise UpdateError(_("L’opération de mise à jour a été annulée."))
-		raise UpdateError(_("Impossible de récupérer %s : %s") % (url, error))
+		message = _("Impossible de récupérer %s : %s") % (url, error)
+		if isinstance(error, HTTPError) and error.code in (404, 410):
+			# Le fichier n'existe pas : cette version est mal publiée.
+			raise UpdateError(message)
+		raise FetchError(message)
 
 
 def _parse_sha256(data, expected_filename=None):
@@ -246,7 +226,7 @@ def _parse_sha256(data, expected_filename=None):
 	if not entries:
 		return None
 
-	all_digests = {digest for digest, _ in entries}
+	all_digests = {digest for digest, _filename in entries}
 	if expected_filename:
 		expected = os.path.basename(str(expected_filename)).lower()
 		named_digests = {
@@ -363,7 +343,9 @@ def check_for_update(current_version, cancellation=None):
 		if version and is_newer_version(version, current_version):
 			candidates.append((_version_key(version), release, version, addon_asset, hash_asset))
 
-	for _, release, version, addon_asset, hash_asset in sorted(
+	unverifiable_version = None
+	# Ne jamais nommer une variable « _ » ici : elle masquerait la traduction.
+	for _key, release, version, addon_asset, hash_asset in sorted(
 		candidates, key=lambda item: item[0], reverse=True
 	):
 		try:
@@ -393,8 +375,17 @@ def check_for_update(current_version, cancellation=None):
 				sha256_url=hash_url,
 				notes=str(release.get("body") or ""),
 			)
+		except FetchError:
+			# Sans réseau, ne pas proposer une version plus ancienne ni dire « à jour ».
+			raise
 		except UpdateError:
 			log.warning("Release Accessolutions NVDA Pro ignorée : %s", version, exc_info=True)
+			unverifiable_version = unverifiable_version or version
+	if unverifiable_version:
+		raise UpdateError(
+			_("La version %s est disponible, mais elle ne peut pas être vérifiée.")
+			% unverifiable_version
+		)
 	return None
 
 
@@ -453,14 +444,42 @@ def _remove_stale_pending_install():
 		shutil.rmtree(path, ignore_errors=True)
 
 
-def _request_remove_installed_addon():
-	addon = _installed_addon()
-	if addon is None or getattr(addon, "isPendingRemove", False):
+def _check_bundle_compatibility(bundle):
+	"""Applique la même règle que NVDA avant d'installer une extension."""
+	if getattr(bundle, "isCompatible", True):
 		return
-	try:
-		addon.requestRemove()
-	except Exception:
-		log.warning("Impossible de planifier la suppression de l'ancienne version", exc_info=True)
+	if getattr(bundle, "canOverrideCompatibility", False) and getattr(
+		bundle, "_hasOverriddenCompat", False
+	):
+		return
+	raise UpdateError(_("Cette mise à jour n'est pas compatible avec votre version de NVDA."))
+
+
+def _install_bundle(installer, bundle):
+	"""Installe le paquet, puis seulement planifie le retrait de l'ancienne version.
+
+	NVDA ne lève pas d'exception en cas d'échec : il renvoie None ou remplit
+	``bundle._installExceptions``. Planifier le retrait avant ce contrôle ferait
+	disparaître l'extension au redémarrage suivant.
+	"""
+	previous = _installed_addon()
+	if previous is not None and getattr(previous, "isPendingRemove", False):
+		raise UpdateError(_(
+			"Une installation ou une suppression d'Accessolutions NVDA Pro attend déjà "
+			"le redémarrage de NVDA. Redémarrez NVDA puis réessayez."
+		))
+	_remove_stale_pending_install()
+	addon = installer(bundle)
+	errors = list(getattr(bundle, "_installExceptions", None) or ())
+	if addon is None or errors:
+		_remove_stale_pending_install()
+		detail = errors[0] if errors else _("erreur inconnue")
+		raise UpdateError(_("NVDA n'a pas pu installer le paquet : %s") % detail)
+	if previous is not None:
+		previous.requestRemove()
+	cleanup = getattr(addon, "_cleanupAddonImports", None)
+	if cleanup is not None:
+		cleanup()
 
 
 def install_package(path, expected_version=None):
@@ -487,9 +506,8 @@ def install_package(path, expected_version=None):
 				_("Incohérence de version : le paquet contient %s au lieu de %s")
 				% (bundled_version, expected_version)
 			)
-		_remove_stale_pending_install()
-		_request_remove_installed_addon()
-		installer(bundle)
+		_check_bundle_compatibility(bundle)
+		_install_bundle(installer, bundle)
 		return
 	legacy_installer = getattr(addonHandler, "installAddonPackage", None)
 	if legacy_installer is not None:
